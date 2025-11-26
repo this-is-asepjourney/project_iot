@@ -1,0 +1,152 @@
+version: '3.8'
+
+services:
+  # ============================================
+  # PostgreSQL with TimescaleDB
+  # ============================================
+  postgres:
+    image: timescale/timescaledb:latest-pg15
+    container_name: iot-postgres
+    environment:
+      POSTGRES_DB: ${DB_NAME:-iot_monitoring}
+      POSTGRES_USER: ${DB_USER:-iot_app}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-your_secure_password_here}
+      TIMESCALEDB_TELEMETRY: ${TIMESCALEDB_TELEMETRY:-off}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/init.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - iot-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-iot_app} -d ${DB_NAME:-iot_monitoring}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ============================================
+  # Mosquitto MQTT Broker
+  # ============================================
+  mosquitto:
+    image: eclipse-mosquitto:latest
+    container_name: iot-mosquitto
+    ports:
+      - "1883:1883"
+      - "9001:9001"
+    volumes:
+      - ./mqtt-broker/mosquitto.conf:/mosquitto/config/mosquitto.conf
+      - mosquitto_data:/mosquitto/data
+      - mosquitto_logs:/mosquitto/log
+    networks:
+      - iot-network
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_sub -t '$$SYS/#' -C 1 -i healthcheck -W 3"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+
+  # ============================================
+  # Python Ingest Service (FastAPI + MQTT Consumer)
+  # ============================================
+  python-ingest:
+    build:
+      context: ./ingest-python
+      dockerfile: Dockerfile
+    container_name: iot-python-ingest
+    environment:
+      DATABASE_URL: postgresql://${DB_USER:-iot_app}:${DB_PASSWORD:-your_secure_password_here}@postgres:5432/${DB_NAME:-iot_monitoring}
+      MQTT_BROKER_HOST: ${MQTT_BROKER_HOST:-mosquitto}
+      MQTT_BROKER_PORT: ${MQTT_BROKER_PORT:-1883}
+      MQTT_USERNAME: ${MQTT_USERNAME:-}
+      MQTT_PASSWORD: ${MQTT_PASSWORD:-}
+      MQTT_TOPIC_PREFIX: ${MQTT_TOPIC_PREFIX:-/iot}
+      SERVICE_PORT: ${PYTHON_SERVICE_PORT:-8000}
+      LOG_LEVEL: ${PYTHON_LOG_LEVEL:-info}
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mosquitto:
+        condition: service_healthy
+    networks:
+      - iot-network
+    restart: unless-stopped
+    volumes:
+      - ./ingest-python:/app
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  # ============================================
+  # Golang Backend API
+  # ============================================
+  go-backend:
+    build:
+      context: ./backend-go
+      dockerfile: Dockerfile
+    container_name: iot-go-backend
+    environment:
+      DATABASE_URL: postgresql://${DB_USER:-iot_app}:${DB_PASSWORD:-your_secure_password_here}@postgres:5432/${DB_NAME:-iot_monitoring}
+      SERVICE_PORT: ${GO_SERVICE_PORT:-8080}
+      JWT_SECRET: ${JWT_SECRET:-your_jwt_secret_key_change_this_in_production}
+      JWT_EXPIRATION_HOURS: ${JWT_EXPIRATION_HOURS:-24}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      LOG_LEVEL: ${GO_LOG_LEVEL:-info}
+      RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS:-100}
+      RATE_LIMIT_WINDOW: ${RATE_LIMIT_WINDOW:-60}
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - iot-network
+    restart: unless-stopped
+    volumes:
+      - ./backend-go:/app
+
+  # ============================================
+  # Next.js Dashboard (Development Mode)
+  # ============================================
+  nextjs-dashboard:
+    build:
+      context: ./dashboard-nextjs
+      dockerfile: Dockerfile.dev
+    container_name: iot-nextjs-dashboard
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8080}
+      NEXT_PUBLIC_WS_URL: ${NEXT_PUBLIC_WS_URL:-ws://localhost:8080}
+      NODE_ENV: ${NODE_ENV:-development}
+    ports:
+      - "3000:3000"
+    depends_on:
+      - go-backend
+    networks:
+      - iot-network
+    restart: unless-stopped
+    volumes:
+      - ./dashboard-nextjs:/app
+      - /app/node_modules
+      - /app/.next
+    command: npm run dev
+
+# ============================================
+# Networks
+# ============================================
+networks:
+  iot-network:
+    driver: bridge
+    name: iot-monitoring-network
+
+# ============================================
+# Volumes
+# ============================================
+volumes:
+  postgres_data:
+    name: iot-postgres-data
+  mosquitto_data:
+    name: iot-mosquitto-data
+  mosquitto_logs:
+    name: iot-mosquitto-logs
